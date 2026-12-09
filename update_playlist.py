@@ -2,16 +2,31 @@ import urllib.request
 
 SOURCE_URL = "https://iptv-org.github.io/iptv/countries/in.m3u"
 CHANNELS_FILE = "channels.txt"
-OUTPUT_FILE = "playlist.m3u8"
+OUTPUT_FILE = "diya.m3u8"
 
 
-def load_channels(filename):
+def load_entries(filename):
+  name_filters = []
+  custom_streams = []
+
   with open(filename, "r", encoding="utf-8") as f:
-    return [line.strip().lower() for line in f if line.strip()]
+    for line in f:
+      line = line.strip()
+      if not line or line.startswith("#"):
+        continue
+
+      if "|" in line:
+        name, url = [part.strip() for part in line.split("|", 1)]
+        if name and url:
+          custom_streams.append((name, url))
+      else:
+        name_filters.append(line.lower())
+
+  return name_filters, custom_streams
 
 
 def build_playlist():
-  wanted_channels = load_channels(CHANNELS_FILE)
+  name_filters, custom_streams = load_entries(CHANNELS_FILE)
 
   req = urllib.request.Request(SOURCE_URL, headers={"User-Agent": "Mozilla/5.0"})
   with urllib.request.urlopen(req, timeout=30) as response:
@@ -24,12 +39,9 @@ def build_playlist():
   while i < len(lines):
     line = lines[i].strip()
     if line.startswith("#EXTINF:"):
-      channel_info = line.lower()
-      # ಮುಂದಿನ ಸಾಲಿನಲ್ಲಿ stream URL ಇದೆಯೇ ಎಂದು ನೋಡುವುದು
       next_line = lines[i + 1].strip() if (i + 1) < len(lines) else ""
-
       if next_line and not next_line.startswith("#"):
-        if any(ch in channel_info for ch in wanted_channels):
+        if any(ch in line.lower() for ch in name_filters):
           output_lines.append(line)
           output_lines.append(next_line)
           matched_count += 1
@@ -37,10 +49,15 @@ def build_playlist():
         continue
     i += 1
 
+  for name, url in custom_streams:
+    output_lines.append(f"#EXTINF:-1,{name}")
+    output_lines.append(url)
+    matched_count += 1
+
   with open(OUTPUT_FILE, "w", encoding="utf-8") as out:
     out.write("\n".join(output_lines) + "\n")
 
-  print(f"Updated {OUTPUT_FILE} with {matched_count} matched entries.")
+  print(f"Updated {OUTPUT_FILE} with {matched_count} channels.")
 
 
 if __name__ == "__main__":
