@@ -1,7 +1,10 @@
 import re
 import urllib.request
 
-SOURCE_URL = "https://iptv-org.github.io/iptv/countries/in.m3u"
+SOURCE_URLS = [
+    "https://iptv-org.github.io/iptv/languages/kan.m3u",
+    "https://iptv-org.github.io/iptv/languages/hin.m3u",
+]
 CHANNELS_FILE = "channels.txt"
 OUTPUT_FILE = "diya.m3u8"
 
@@ -24,13 +27,16 @@ def load_entries(filename):
 
 
 def get_display_name(extinf_line):
-  # ಕೊನೆಯ comma ನಂತರ ಇರುವ ಚಾನೆಲ್ ಹೆಸರು (ಉದಾ: "Colors Kannada HD (1080i)")
   if "," in extinf_line:
     raw_name = extinf_line.split(",", 1)[1].strip().lower()
-    # (1080p), [Not 24/7] ಮುಂತಾದವುಗಳನ್ನು ತೆಗೆದು ಶುದ್ಧ ಹೆಸರು ಪಡೆಯುವುದು
     clean_name = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", raw_name).strip()
     return clean_name, raw_name
   return "", ""
+
+
+def has_hd_quality(extinf_line):
+  text = extinf_line.lower()
+  return "1080" in text or "720" in text
 
 
 def parse_source_m3u(url):
@@ -43,19 +49,41 @@ def parse_source_m3u(url):
   while i < len(lines):
     line = lines[i].strip()
     if line.startswith("#EXTINF:"):
-      next_line = lines[i + 1].strip() if (i + 1) < len(lines) else ""
-      if next_line and not next_line.startswith("#"):
+      block = [line]
+      j = i + 1
+      stream_url = ""
+      while j < len(lines):
+        nxt = lines[j].strip()
+        if not nxt:
+          j += 1
+          continue
+        if nxt.startswith("#EXTINF:"):
+          break
+        block.append(nxt)
+        if not nxt.startswith("#"):
+          stream_url = nxt
+          j += 1
+          break
+        j += 1
+
+      if stream_url:
         clean_name, raw_name = get_display_name(line)
-        items.append((line, next_line, clean_name, raw_name))
-        i += 2
-        continue
+        items.append((block, stream_url, clean_name, raw_name, has_hd_quality(line)))
+      i = j
+      continue
     i += 1
   return items
 
 
 def build_playlist():
   entries = load_entries(CHANNELS_FILE)
-  source_items = parse_source_m3u(SOURCE_URL)
+
+  source_items = []
+  for url in SOURCE_URLS:
+    try:
+      source_items.extend(parse_source_m3u(url))
+    except Exception as e:
+      print(f"Error fetching {url}: {e}")
 
   output_lines = ["#EXTM3U"]
   used_urls = set()
@@ -69,34 +97,24 @@ def build_playlist():
         used_urls.add(val2)
         added_count += 1
     else:
-      matched = False
-      # ಮೊದಲು ನಿಖರ ಹೆಸರಿಗೆ (exact clean_name) ಹೊಂದಿಕೆಯಾಗುತ್ತದೆಯೇ ಎಂದು ನೋಡುವುದು
-      for extinf, stream_url, clean_name, _ in source_items:
+      # ಮೊದಲು 1080 / 720 ಇರುವ ಮ್ಯಾಚ್ ಹುಡುಕುವುದು, ನಂತರ ಉಳಿದ ಮ್ಯಾಚ್ ನೋಡುವುದು
+      candidates = []
+      for block, stream_url, clean_name, raw_name, is_hd in source_items:
         if stream_url in used_urls:
           continue
-        if val1 == clean_name:
-          output_lines.append(extinf)
-          output_lines.append(stream_url)
-          used_urls.add(stream_url)
-          added_count += 1
-          matched = True
-          break
+        if val1 == clean_name or val1 in clean_name or val1 in raw_name:
+          candidates.append((is_hd, block, stream_url))
 
-      # ನಿಖರ ಹೆಸರು ಸಿಗದಿದ್ದರೆ ಭಾಗಶಃ ಹೊಂದಿಕೆಯನ್ನು (partial match) ಪರಿಶೀಲಿಸುವುದು
-      if not matched:
-        for extinf, stream_url, _, raw_name in source_items:
-          if stream_url in used_urls:
-            continue
-          if val1 in raw_name:
-            output_lines.append(extinf)
-            output_lines.append(stream_url)
-            used_urls.add(stream_url)
-            added_count += 1
-            matched = True
-            break
-
-      if not matched:
+      if not candidates:
         print(f"Not matched: {val1}")
+        continue
+
+      # 1080/720 (is_hd=True) ಇರುವುದನ್ನು ಮೊದಲು ಸೇರಿಸುವುದು
+      candidates.sort(key=lambda item: 0 if item[0] else 1)
+      _, chosen_block, chosen_url = candidates[0]
+      output_lines.extend(chosen_block)
+      used_urls.add(chosen_url)
+      added_count += 1
 
   with open(OUTPUT_FILE, "w", encoding="utf-8") as out:
     out.write("\n".join(output_lines) + "\n")
