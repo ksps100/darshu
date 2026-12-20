@@ -1,0 +1,108 @@
+name: Update IPTV Playlist
+
+on:
+  schedule:
+    - cron: '30 0 * * *'
+  push:
+    paths:
+      - 'channels.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build diya.m3u with original categories
+        run: |
+          python - <<'EOF'
+          import re, urllib.request
+
+          sources = [
+              "https://dearbulut.github.io/iptv/playlists/language/kan.m3u",
+              "https://dearbulut.github.io/iptv/playlists/language/hin.m3u",
+          ]
+
+          def norm(s):
+              s = s.lower()
+              s = re.sub(r'\b(hd|sd|fhd|uhd|4k)\b', ' ', s)
+              return re.sub(r'[^a-z0-9]+', '', s)
+
+          with open("channels.txt", "r", encoding="utf-8") as f:
+              wanted = [
+                  line.strip() for line in f
+                  if line.strip() and not line.strip().startswith("#") and not (line.strip().startswith("[") and line.strip().endswith("]"))
+              ]
+
+          entries = []
+          for url in sources:
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              text = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", errors="ignore")
+              lines = text.splitlines()
+              i = 0
+              while i < len(lines):
+                  line = lines[i].strip()
+                  if line.startswith("#EXTINF"):
+                      extinf = line
+                      stream_url = ""
+                      j = i + 1
+                      while j < len(lines):
+                          nxt = lines[j].strip()
+                          if nxt and not nxt.startswith("#"):
+                              stream_url = nxt
+                              i = j
+                              break
+                          j += 1
+                      if stream_url:
+                          label = extinf.split(",")[-1].strip()
+                          tvg = re.search(r'tvg-name="([^"]*)"', extinf)
+                          combined = f"{label} {tvg.group(1) if tvg else ''}"
+                          entries.append((norm(label), norm(combined), extinf, stream_url))
+                  i += 1
+
+          matched_rows = []
+          missing = []
+          used_urls = set()
+
+          for name in wanted:
+              target = norm(name)
+              chosen = None
+              for n_label, n_comb, extinf, stream_url in entries:
+                  if stream_url in used_urls:
+                      continue
+                  if n_label == target or (target and (target in n_comb or n_comb in target)):
+                      chosen = (extinf, stream_url)
+                      break
+              if chosen:
+                  extinf, stream_url = chosen
+                  used_urls.add(stream_url)
+                  matched_rows.append((extinf, stream_url))
+              else:
+                  missing.append(name)
+
+          print(f"Total entries fetched: {len(entries)} | Matched: {len(matched_rows)} | Missing: {len(missing)}")
+          if missing:
+              print("Missing:", ", ".join(missing))
+
+          with open("diya.m3u", "w", encoding="utf-8") as f:
+              f.write("#EXTM3U\n")
+              for extinf, stream_url in matched_rows:
+                  f.write(f"{extinf}\n{stream_url}\n")
+          EOF
+
+      - name: Commit and push updated playlist
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add diya.m3u
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-update diya.m3u" && git push)
