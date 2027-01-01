@@ -1,0 +1,162 @@
+name: Update IPTV Playlist
+
+on:
+  schedule:
+    - cron: '30 0 * * *'
+  push:
+    paths:
+      - 'channels.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build diya.m3u without EPG header
+        run: |
+          python - <<'EOF'
+          import os, re, time, urllib.request
+
+          sources = [
+              "https://dearbulut.github.io/iptv/playlists/language/kan.m3u",
+              "https://dearbulut.github.io/iptv/playlists/language/hin.m3u",
+          ]
+
+          fallback_streams = {}
+
+          def norm(s):
+              s = s.lower()
+              s = re.sub(r'\b(hd|sd|fhd|uhd|4k)\b', ' ', s)
+              return re.sub(r'[^a-z0-9]+', '', s)
+
+          def fetch_with_retry(url, retries=3, delay=3, timeout=30):
+              last_err = None
+              for attempt in range(1, retries + 1):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                      with urllib.request.urlopen(req, timeout=timeout) as resp:
+                          return resp.read().decode("utf-8", errors="ignore")
+                  except Exception as exc:
+                      last_err = exc
+                      print(f"Attempt {attempt}/{retries} failed for {url}: {exc}")
+                      if attempt < retries:
+                          time.sleep(delay * attempt)
+              raise RuntimeError(f"All {retries} retries failed for {url}: {last_err}")
+
+          with open("channels.txt", "r", encoding="utf-8") as f:
+              wanted = [
+                  line.strip() for line in f
+                  if line.strip() and not line.strip().startswith("#") and not (line.strip().startswith("[") and line.strip().endswith("]"))
+              ]
+
+          entries = []
+          source_status = []
+          for url in sources:
+              try:
+                  text = fetch_with_retry(url)
+                  source_status.append((url, "OK"))
+              except Exception as exc:
+                  print(f"WARNING: Skipping failed source {url} -> {exc}")
+                  source_status.append((url, f"FAILED ({exc})"))
+                  continue
+
+              lines = text.splitlines()
+              i = 0
+              while i < len(lines):
+                  line = lines[i].strip()
+                  if line.startswith("#EXTINF"):
+                      extinf = line
+                      opts = []
+                      stream_url = ""
+                      j = i + 1
+                      while j < len(lines):
+                          nxt = lines[j].strip()
+                          if nxt.startswith("#EXTVLCOPT"):
+                              opts.append(nxt)
+                          elif nxt and not nxt.startswith("#"):
+                              stream_url = nxt
+                              i = j
+                              break
+                          j += 1
+                      if stream_url:
+                          label = extinf.split(",")[-1].strip()
+                          tvg = re.search(r'tvg-name="([^"]*)"', extinf)
+                          combined = f"{label} {tvg.group(1) if tvg else ''}"
+                          entries.append((norm(label), norm(combined), extinf, opts, stream_url))
+                  i += 1
+
+          if not entries:
+              raise RuntimeError("No playlist entries fetched from any source; aborting to protect diya.m3u.")
+
+          matched_rows = []
+          fallback_used = []
+          missing = []
+          used_urls = set()
+
+          for name in wanted:
+              target = norm(name)
+              chosen = None
+              for n_label, n_comb, extinf, opts, stream_url in entries:
+                  if stream_url in used_urls:
+                      continue
+                  if n_label == target or (target and (target in n_comb or n_comb in target)):
+                      chosen = (extinf, opts, stream_url)
+                      break
+              if chosen:
+                  extinf, opts, stream_url = chosen
+                  used_urls.add(stream_url)
+                  matched_rows.append((extinf, opts, stream_url))
+              elif target in fallback_streams:
+                  fb_extinf, fb_url = fallback_streams[target]
+                  matched_rows.append((fb_extinf, [], fb_url))
+                  fallback_used.append(name)
+              else:
+                  missing.append(name)
+
+          output_path = "diya.m3u"
+          with open(output_path, "w", encoding="utf-8") as f:
+              f.write("#EXTM3U\n")
+              for extinf, opts, stream_url in matched_rows:
+                  f.write(f"{extinf}\n")
+                  for opt in opts:
+                      f.write(f"{opt}\n")
+                  f.write(f"{stream_url}\n")
+
+          size_kb = os.path.getsize(output_path) / 1024
+          print(f"Total entries fetched: {len(entries)} | Matched: {len(matched_rows)} | Fallback: {len(fallback_used)} | Missing: {len(missing)} | Size: {size_kb:.1f} KB")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as s:
+                  s.write("## IPTV Playlist Update Summary\n\n")
+                  s.write(f"- **Output file:** `{output_path}` ({size_kb:.1f} KB)\n")
+                  s.write(f"- **Wanted channels:** {len(wanted)}\n")
+                  s.write(f"- **Matched channels:** {len(matched_rows)}\n")
+                  s.write(f"- **Fallback used:** {len(fallback_used)}\n")
+                  s.write(f"- **Missing channels:** {len(missing)}\n\n")
+                  s.write("### Sources\n")
+                  for u, st in source_status:
+                      s.write(f"- `{u}`: {st}\n")
+                  if fallback_used:
+                      s.write("\n### Fallback Channels\n- " + ", ".join(fallback_used) + "\n")
+                  if missing:
+                      s.write("\n### Missing Channels\n- " + ", ".join(missing) + "\n")
+          EOF
+
+      - name: Commit and push updated playlist
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add diya.m3u
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-update diya.m3u" && git push)
